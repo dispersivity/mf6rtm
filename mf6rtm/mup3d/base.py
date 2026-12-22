@@ -807,6 +807,8 @@ class Mup3d(object):
         self.fixed_components = None
         self.componenth2o = False
         self.config = MF6RTMConfig() #default config
+        self.recirculating_column = None
+        self._recirculating_column_phases = None
         self._gwt_sim = None
         self._gwt_name = None
         self._diffusion_coeff = {}
@@ -1018,6 +1020,7 @@ class Mup3d(object):
         None
         """
         assert isinstance(chem_stress, ChemStress), 'chem_stress must be an instance of the ChemStress class'
+        self._check_recirculating_column_inlet(chem_stress)
         attribute_name = chem_stress.packnme
         setattr(self, attribute_name, chem_stress)
 
@@ -1411,6 +1414,8 @@ class Mup3d(object):
             tables.warn_default_equilibrate('SURFACE', defaulted,
                                             *self._equilibrate_source(self.surfaces_phases))
 
+        script += self._recirculating_column_block()
+
         # add end of line before postfix
         script += utils.endmainblock
 
@@ -1640,6 +1645,120 @@ class Mup3d(object):
         self.config.ddmt = {"immobile_yaml": path.as_posix()}
         return self.config.ddmt
 
+    def set_recirculating_column(self, inlet, outlet, volume, solution, phases=None) -> dict:
+        """Recirculate the column outflow through a reservoir kept by mf6rtm.
+
+        Experimental, and meant for recirculating column experiments only; its
+        inputs may change. Water leaving at ``outlet`` goes into a well-mixed
+        reservoir, reacts there with ``phases`` and is injected again at
+        ``inlet``. Call it before ``initialize()``. The flow packages are checked
+        when the run starts.
+
+        Parameters
+        ----------
+        inlet : str
+            Name of the WEL package of the flow model that injects the reservoir
+            water. It needs a ``ChemStress`` with the reservoir's ``solution``.
+        outlet : str
+            Name of the flow package where water leaves the column (CHD, GHB,
+            DRN or WEL).
+        volume : float
+            Water volume of the reservoir at the start, in m3. After that it
+            follows the outlet and inlet flows.
+        solution : int
+            Number of the solution the reservoir starts with. It is used as
+            typed; the phases are first met at the end of the first time step.
+        phases : pandas.DataFrame, optional
+            Phases the reservoir is brought to equilibrium with at the end of
+            every time step, with full amounts each time. Columns as in
+            ``EquilibriumPhases`` without ``block``: ``phase`` is required;
+            ``si``, ``m0``, ``alternative``, ``constraint`` and
+            ``force_equality`` are optional. For a gas, ``si`` is log10 of its
+            partial pressure in atm. Without it the reservoir only mixes.
+
+        Returns
+        -------
+        dict
+            The ``recirculating_column`` section of the configuration, without
+            the phases block number, which is set by ``initialize()``.
+
+        Raises
+        ------
+        RuntimeError
+            If called after ``initialize()``.
+        ValueError
+            If called twice, if inlet and outlet are the same package, if the
+            volume is not a number above 0, if the solution is not defined, or
+            if the phases table is not valid.
+        TypeError
+            If ``phases`` is not a DataFrame.
+        """
+        if self.components is not None:
+            raise RuntimeError("Call set_recirculating_column() before model.initialize().")
+        if self.recirculating_column is not None:
+            raise ValueError("Only one recirculating column reservoir is supported.")
+        inlet, outlet = str(inlet), str(outlet)
+        if inlet.lower() == outlet.lower():
+            raise ValueError(f"Recirculating column inlet and outlet are both '{inlet}'; they must be two packages.")
+        is_number = isinstance(volume, (int, float, np.integer, np.floating)) and not isinstance(volume, bool)
+        if not is_number or not volume > 0:
+            raise ValueError(f"Recirculating column volume must be a number above 0 (m3), got {volume!r}.")
+        defined = getattr(self.solutions, 'block_numbers', None)
+        if defined is None:  # dict input: solutions are numbered from 1
+            defined = list(range(1, len(np.atleast_1d(next(iter(self.solutions.data.values())))) + 1))
+        if solution not in defined:
+            raise ValueError(f"Recirculating column refers to undefined solution {solution}; "
+                             f"defined solutions are {list(defined)}.")
+
+        if phases is not None:
+            if not hasattr(phases, "columns") or "phase" not in phases.columns:
+                raise TypeError("Recirculating column phases must be a DataFrame with a 'phase' column, "
+                                f"got {type(phases).__name__}.")
+            if "block" in phases.columns:
+                raise ValueError("Recirculating column phases take no 'block' column; the reservoir has one block.")
+            # the real block number is only known in initialize(), once the grid blocks are set
+            _, data, extras, _ = tables.read_equilibrium_phase_tables(phases.assign(block=1))
+            self._recirculating_column_phases = (data[0], extras.get(1, {}))
+
+        warnings.warn(
+            "set_recirculating_column is experimental and meant for recirculating column experiments; "
+            "its inputs may change.", UserWarning, stacklevel=2)
+        self.recirculating_column = {"inlet": inlet, "outlet": outlet, "volume": float(volume),
+                                     "solution": int(solution)}
+        return dict(self.recirculating_column)
+
+    def _recirculating_column_block(self) -> str:
+        """EQUILIBRIUM_PHASES block of the reservoir, numbered above the grid's blocks."""
+        if self.recirculating_column is None or self._recirculating_column_phases is None:
+            return ""
+        phases, extras = self._recirculating_column_phases
+        names = utils.get_compound_names(self.database, 'PHASES')
+        for phase in phases:
+            if phase not in names:
+                raise ValueError(f"Recirculating column phase '{phase}' is not in the database.")
+        used = [0]
+        if self.equilibrium_phases is not None:
+            numbers = getattr(self.equilibrium_phases, 'block_numbers', None)
+            used += numbers if numbers is not None else [i + 1 for i in self.equilibrium_phases.data]
+        number = int(max(used)) + 1
+        self.recirculating_column["phases_block"] = number
+        return tables.equilibrium_phases_block(number, phases, extras, "recirculating column reservoir")
+
+    def _check_recirculating_column_inlet(self, chem_stress) -> None:
+        """The inlet well must start with the reservoir's solution."""
+        if self.recirculating_column is None:
+            return
+        inlet = self.recirculating_column["inlet"]
+        if str(chem_stress.packnme).lower() != inlet.lower() or chem_stress.sol_spd is None:
+            return
+        spd = chem_stress.sol_spd
+        used = [sol for sols in spd.values() for sol in sols] if isinstance(spd, dict) else list(spd)
+        solution = self.recirculating_column["solution"]
+        other = [sol for sol in used if sol != solution]
+        if other:
+            raise ValueError(f"Recirculating column inlet '{inlet}' starts with solution {other[0]} but the "
+                             f"reservoir starts with solution {solution}; they must be the same.")
+
     def get_config(self):
         """Retrieve config object
 
@@ -1660,6 +1779,9 @@ class Mup3d(object):
         """
         assert self.wd is not None, "Model directory not specified"
         config_path = self.wd / "mf6rtm.toml"
+        if self.recirculating_column is not None:
+            # set here so that it survives a set_config() made after set_recirculating_column()
+            self.config.recirculating_column = dict(self.recirculating_column)
         print(self.config)
         self.config.save_to_file(filepath=config_path)
         return config_path

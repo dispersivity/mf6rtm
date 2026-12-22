@@ -17,6 +17,7 @@ from mf6rtm.simulation.ddmt import ImmobileChemistry
 from mf6rtm.simulation.discretization import total_cells_in_grid
 from mf6rtm.simulation.mf6api import Mf6API
 from mf6rtm.simulation.phreeqcbmi import PhreeqcBMI
+from mf6rtm.simulation.recirculating_column import RecirculatingColumn
 
 # warnings.filterwarnings("ignore")
 # warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -369,6 +370,9 @@ class Mf6RTM(object):
         immobile_yaml = self.config.ddmt.get("immobile_yaml")
         self.ddmt = ImmobileChemistry(self, immobile_yaml) if immobile_yaml else None
         self.selected_output_immobile = None
+        # recirculating column experiments: off unless mf6rtm.toml has the section
+        recirculating = getattr(self.config, "recirculating_column", None)
+        self.recirculating_column = RecirculatingColumn(self, recirculating) if recirculating else None
         self.set_emulator_training()
 
     def set_emulator_training(self) -> None:
@@ -545,6 +549,8 @@ class Mf6RTM(object):
         self.selected_output._write_sout_headers()
         if self.ddmt is not None and self.reactive:
             self._prepare_ddmt()
+        if self.recirculating_column is not None:
+            self.recirculating_column.prepare()
 
     def _prepare_ddmt(self) -> None:
         """Prepare the immobile chemistry and its selected output (sout_immobile, same format as sout, 1e30 without immobile water)."""
@@ -775,12 +781,18 @@ class Mf6RTM(object):
             self.mf6api.prepare_time_step(0.0)
             dt = self._set_time_step()
             dt_react += dt
+            if self.recirculating_column is not None:
+                self.recirculating_column.start_step()
             self.mf6api._solve_gwt()
+            if self.recirculating_column is not None:
+                # before the grid reactions: MF6 took the outlet water out as transport left it
+                self.recirculating_column.read_step(dt)
 
             # get saturation
             self.get_saturation_from_mf6()
             # check_reactive_kstp()
-            if self.is_reactive_tstep():
+            reactive_tstep = self.is_reactive_tstep()
+            if reactive_tstep:
                 self.phreeqcbmi.SetSaturation(self.phreeqcbmi.sat_now)
                 c_dbl_vect, mf6_conc_m3_array = self._transfer_array_to_phreeqcrm()
                 self.phreeqcbmi._get_kper_kstp_from_mf6api(self.mf6api)
@@ -821,6 +833,9 @@ class Mf6RTM(object):
 
                 self._set_conc_at_previous_kstep(mf6_conc_m3_array)
 
+            if self.recirculating_column is not None:
+                # the reservoir mixes every step and reacts when the grid does
+                self.recirculating_column.end_step(react=reactive_tstep)
             self.mf6api.finalize_time_step()
             ctime = self._set_ctime()  # update the current time tracking
             etime = self._set_etime()

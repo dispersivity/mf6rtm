@@ -1841,3 +1841,100 @@ if __name__ == '__main__':
 #     test01_yaml()
 
 
+# ---------------------------------------------------------------- recirculating column
+def _calcite_column(ws, recirculate, nstp, dt=3.0):
+    """1 m calcite column of 10 cells; with ``recirculate`` its outflow returns through a reservoir open to air."""
+    import warnings
+
+    import phreeqcrm
+
+    nlay, nrow, ncol = 1, 1, 10
+    prsity, flow, offset = 0.3, 0.03, 1.0  # one pore volume in 10 d; the offset keeps the charge positive
+    solutions = mup3d.Solutions(pd.DataFrame({
+        "block": [1, 1, 2, 2], "element": ["Na", "Cl", "Na", "Cl"], "conc": [1e-3] * 4}))
+    calcite = mup3d.EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Calcite"], "si": [0.0], "m0": [0.1]}), ic=1)
+    air = pd.DataFrame({"phase": ["CO2(g)", "O2(g)"], "si": [-3.4, -0.68], "m0": [10.0, 10.0]})
+
+    model = mup3d.Mup3d("calcite", solutions, nlay, nrow, ncol)
+    model.set_wd(ws)
+    model.set_database(os.path.join(databasews, "phreeqc.dat"))
+    model.set_charge_offset(offset)
+    model.set_equilibrium_phases(calcite)
+    if recirculate:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            model.set_recirculating_column(inlet="wel", outlet="CHD", volume=0.15, solution=2, phases=air)
+    model.initialize()
+    wellchem = mup3d.ChemStress("wel")
+    wellchem.set_spd([2])
+    model.set_chem_stress(wellchem)
+    build_mf6_1d_injection_model(
+        model, 1, [(nstp * dt, nstp, 1.0)], "meters", "days", nlay, nrow, ncol, 0.1, 1.0, 1.0, 0.0,
+        [[(0, 0, 0), flow] + list(model.wel.data[0])], [[(0, 0, ncol - 1), 1.0]], prsity, 1.0, 1.0, 0.01, 0,
+        1e-10, np.ones((nlay, nrow, ncol)), 1e-10, 1.0, 100, 300)
+    assert model.run(libname=lib_name, charge_offset=offset)
+
+    # the answer PHREEQC gives with no transport: the start water with calcite and air at equilibrium
+    rm = phreeqcrm.PhreeqcRM(1, 1)
+    rm.SetUnitsSolution(2)
+    rm.SetUnitsPPassemblage(1)
+    rm.SetPorosity([1.0])
+    rm.SetScreenOn(False)
+    utils.check_phreeqcrm_status(rm, rm.LoadDatabase(os.path.join(databasews, "phreeqc.dat")), "LoadDatabase")
+    batch = ("SOLUTION 1\n units mol/kgw\n Na 1e-3\n Cl 1e-3\n"
+             "EQUILIBRIUM_PHASES 1\n Calcite 0 0.1\n CO2(g) -3.4 10\n O2(g) -0.68 10\n"
+             "SELECTED_OUTPUT 1\n -reset false\n -pH true\n -totals Ca C(4)\nEND\n")
+    utils.check_phreeqcrm_status(rm, rm.RunString(True, True, True, batch), "RunString")
+    rm.FindComponents()
+    utils.check_phreeqcrm_status(rm, rm.InitialPhreeqc2Module([1, 1, -1, -1, -1, -1, -1]), "InitialPhreeqc2Module")
+    rm.SetSelectedOutputOn(True)
+    utils.check_phreeqcrm_status(rm, rm.RunCells(), "RunCells")
+    rm.SetCurrentSelectedOutputUserNumber(1)
+    reference = dict(zip(("pH", "Ca", "C"), (float(v) for v in rm.GetSelectedOutput())))
+    return model, reference
+
+
+def test_recirculating_column_calcite_open_to_air(tmp_path):
+    """Recirculating column: a calcite column whose outflow returns through a reservoir open to air.
+
+    Reference: PHREEQC alone, same database, one batch equilibrium of the start water with calcite,
+    CO2(g) at 10^-3.4 atm and O2(g) (pH 8.22; textbook open-system value 8.3, Appelo and Postma 2005).
+    Limits: pH 0.02, Ca and C 1%. Both are at equilibrium with one database, so what is left is how
+    close the run is to its end state after 60 turnovers of the loop. Without recirculation the
+    column stays at closed-system equilibrium (pH 9.9), which the second run checks.
+    """
+    nstp = 300
+    model, reference = _calcite_column(tmp_path / "loop", recirculate=True, nstp=nstp)
+    assert reference["pH"] == pytest.approx(8.3, abs=0.1)
+
+    columns = {"pH": "solution_ph", "Ca": "solution_total_molality_Ca", "C": "solution_total_molality_C(4)"}
+    grid = pd.read_csv(os.path.join(model.wd, "sout.csv"))
+    reservoir = pd.read_csv(os.path.join(model.wd, "sout_recirculating_column.csv"))
+    end = {"reservoir": reservoir.iloc[[-1]], "column": grid[grid["time_d"] == grid["time_d"].max()]}
+    assert len(end["column"]) == 10
+    for where, rows in end.items():
+        np.testing.assert_allclose(rows[columns["pH"]], reference["pH"], atol=0.02, err_msg=f"pH, {where}")
+        for name in ("Ca", "C"):
+            np.testing.assert_allclose(rows[columns[name]], reference[name], rtol=0.01, err_msg=f"{name}, {where}")
+
+    # MODFLOW 6's own transport budget, for the components the reactions move
+    for component in ("Ca", "C"):
+        lst = flopy.utils.Mf6ListBudget(Path(model.wd) / f"{component}.lst", budgetkey="MASS BUDGET FOR ENTIRE MODEL")
+        incremental, _ = lst.get_dataframes(diff=False)
+        assert incremental["PERCENT_DISCREPANCY"].abs().max() < 0.01, component
+
+    # the reservoir's budget: stored changes by what came in, what went out and what reacted
+    ledger = pd.read_csv(os.path.join(model.wd, "recirculating_column_budget.csv"))
+    for component in ("Ca", "C"):
+        rows = ledger[ledger["component"] == component]
+        change = (rows["from_column"] - rows["to_column"] + rows["reaction"]).to_numpy()[1:]
+        np.testing.assert_allclose(np.diff(rows["stored"]), change, rtol=1e-9, atol=1e-12)
+    # carbon only enters the loop from the air, through the reservoir reaction
+    assert ledger[ledger["component"] == "C"]["reaction"].sum() > 0.0
+
+    # without the reservoir the column never gets there
+    plain, _ = _calcite_column(tmp_path / "plain", recirculate=False, nstp=60)
+    grid = pd.read_csv(os.path.join(plain.wd, "sout.csv"))
+    last = grid[grid["time_d"] == grid["time_d"].max()]
+    assert (last[columns["pH"]] > 9.5).all()
+    assert (last[columns["Ca"]] < 0.5 * reference["Ca"]).all()

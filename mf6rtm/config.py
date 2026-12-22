@@ -41,7 +41,7 @@ class MF6RTMConfig:
         List of time steps for reaction calculations.
     """
     # Config sections whose kwargs use the flat convention folded
-    _SECTION_PREFIXES = ("reactive_", "emulator_", "output_", "solver_", "ddmt_")
+    _SECTION_PREFIXES = ("reactive_", "emulator_", "output_", "solver_", "ddmt_", "recirculating_column_")
 
     def __init__(self, **kwargs):
         """Basic initialization."""
