@@ -29,12 +29,15 @@ VOLUME = 0.3
 CHARGE_OFFSET = 1.0
 
 
-def _run(ws, nper=1, nstp=100, dt=2.0, column_cl=1e-3, reservoir_cl=5e-3, phases=None, returned=1.0, charge_offset=CHARGE_OFFSET):
+def _run(ws, nper=1, nstp=100, dt=2.0, column_cl=1e-3, reservoir_cl=5e-3, phases=None, returned=1.0,
+         charge_offset=CHARGE_OFFSET, kinetics=None, rates="", react_steps=None, substeps=1):
     """Build and run the column; return the moles at the start and what the reservoir did in every step.
 
     ``returned`` is the share of the column outflow that goes to the reservoir.
     Below 1 the outlet is an extraction well and the rest leaves through the
     constant head, so the reservoir takes in less water than it gives.
+    ``rates`` is the RATES block for ``kinetics``; ``react_steps`` are the steps
+    of period 1 that react, every step by default.
     """
     solutions = Solutions(pd.DataFrame({
         "block": [1, 1, 2, 2],
@@ -45,10 +48,16 @@ def _run(ws, nper=1, nstp=100, dt=2.0, column_cl=1e-3, reservoir_cl=5e-3, phases
     model.set_wd(ws)
     model.set_database(DATABASE)
     model.set_charge_offset(charge_offset)
+    if rates:
+        Path(ws, "rates.phqr").write_text(rates)
+        model.set_postfix(str(Path(ws, "rates.phqr")))
+    if react_steps is not None:
+        model.set_config(reactive_timing="user", reactive_tsteps=[[1, step] for step in react_steps])
     outlet = "chd" if returned == 1.0 else "wel-out"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        model.set_recirculating_column(inlet="wel", outlet=outlet, volume=VOLUME, solution=2, phases=phases)
+        model.set_recirculating_column(inlet="wel", outlet=outlet, volume=VOLUME, solution=2, phases=phases,
+                                      kinetics=kinetics, substeps=substeps)
     model.initialize()
     inlet = ChemStress("wel")
     inlet.set_spd([2])
@@ -96,8 +105,8 @@ def _run(ws, nper=1, nstp=100, dt=2.0, column_cl=1e-3, reservoir_cl=5e-3, phases
         steps = []
         end_step = reservoir.end_step
 
-        def record(react=True):
-            end_step(react=react)
+        def record(**arguments):
+            end_step(**arguments)
             mf6api = mf6rtm.mf6api
             steps.append({
                 "volume": reservoir.volume,
@@ -211,3 +220,71 @@ def test_run_writes_the_reservoir_output_and_budget(tmp_path):
     # the reservoir's own budget closes over the run
     change = chloride["from_column"].sum() - chloride["to_column"].sum() + chloride["reaction"].sum()
     assert chloride["stored"].iloc[-1] - VOLUME * start_reservoir(start, "Cl") == pytest.approx(change, abs=1e-12)
+
+
+@pytest.mark.parametrize("react_steps, lengths", [
+    (None, [2.0] * 10),
+    # days since the last reaction, skipped steps included; mf6rtm always reacts at step 1
+    ([1, 3, 5, 10], [2.0, 4.0, 4.0, 10.0]),
+])
+def test_run_with_a_rate_closes_the_kinetic_budget(tmp_path, react_steps, lengths):
+    """CO2 enters the shrinking reservoir at 1e-9 mol per litre per second."""
+    kinetics = pd.DataFrame({"rate": ["CO2(g)"], "m0": [0.01], "formula": ["CO2 1"], "parm1": [1e-9]})
+    rates = "RATES\nCO2(g)\n-start\n10 SAVE PARM(1)*TIME\n-end\nEND\n"
+    _run(tmp_path, nstp=10, dt=2.0, returned=0.9, kinetics=kinetics, rates=rates, react_steps=react_steps)
+    sout = pd.read_csv(tmp_path / "sout_recirculating_column.csv")
+    ledger = pd.read_csv(tmp_path / "recirculating_column_budget.csv")
+    steps = np.array(react_steps or range(1, 11))
+    assert sout["time_d"].tolist() == pytest.approx(steps * 2.0)
+    # the reservoir loses 0.006 m3 per step
+    litres = 1000.0 * (VOLUME - 0.1 * FLOW * 2.0 * steps)
+    entered = 1e-9 * 86400.0 * np.array(lengths) * litres
+    left = sout["kinetic_moles_CO2(g)"].to_numpy()
+    assert left == pytest.approx(0.01 * 1000.0 * VOLUME - np.cumsum(entered), rel=1e-7)
+    # what the rate loses is what the budget says the water gains
+    carbon = ledger[ledger["component"] == "C"].reset_index(drop=True)
+    reaction = np.zeros(10)
+    reaction[steps - 1] = -np.diff(left, prepend=0.01 * 1000.0 * VOLUME)
+    assert carbon["reaction"].tolist() == pytest.approx(reaction.tolist(), rel=1e-6, abs=1e-12)
+
+
+@pytest.mark.parametrize("react_steps", [None, [1, 3, 5, 10]], ids=["all", "user_timing"])
+def test_run_gives_a_rate_the_run_time(tmp_path, react_steps):
+    """A rate of a * TOTAL_TIME in a reservoir of constant volume adds a / 2 * t**2 per litre by time t."""
+    kinetics = pd.DataFrame({"rate": ["CO2(g)"], "m0": [0.01], "formula": ["CO2 1"], "parm1": [1e-15]})
+    rates = "RATES\nCO2(g)\n-start\n10 SAVE PARM(1)*TOTAL_TIME*TIME\n-end\nEND\n"
+    _run(tmp_path, nstp=10, dt=2.0, kinetics=kinetics, rates=rates, react_steps=react_steps)
+    sout = pd.read_csv(tmp_path / "sout_recirculating_column.csv")
+    seconds = 86400.0 * sout["time_d"].to_numpy()
+    left = sout["kinetic_moles_CO2(g)"].to_numpy()
+    assert 0.01 * 1000.0 * VOLUME - left == pytest.approx(1000.0 * VOLUME * 0.5e-15 * seconds**2, rel=1e-5)
+
+
+def test_run_with_substeps_closes_the_kinetic_budget(tmp_path):
+    """CO2 enters the shrinking reservoir at 1e-9 mol per litre per second, in 4 parts per step."""
+    kinetics = pd.DataFrame({"rate": ["CO2(g)"], "m0": [0.01], "formula": ["CO2 1"], "parm1": [1e-9]})
+    rates = "RATES\nCO2(g)\n-start\n10 SAVE PARM(1)*TIME\n-end\nEND\n"
+    _run(tmp_path, nstp=10, dt=2.0, returned=0.9, kinetics=kinetics, rates=rates, substeps=4)
+    sout = pd.read_csv(tmp_path / "sout_recirculating_column.csv")
+    ledger = pd.read_csv(tmp_path / "recirculating_column_budget.csv")
+    assert sout["time_d"].tolist() == pytest.approx(np.arange(1, 11) * 2.0)
+    # each part lasts 0.5 d and reacts in the volume it leaves behind
+    litres = 1000.0 * (VOLUME - 0.1 * FLOW * 0.5 * np.arange(1, 41))
+    entered = (1e-9 * 0.5 * 86400.0 * litres).reshape(10, 4).sum(axis=1)
+    left = sout["kinetic_moles_CO2(g)"].to_numpy()
+    assert left == pytest.approx(0.01 * 1000.0 * VOLUME - np.cumsum(entered), rel=1e-7)
+    carbon = ledger[ledger["component"] == "C"]
+    assert carbon["reaction"].tolist() == pytest.approx(entered.tolist(), rel=1e-6)
+
+
+def test_run_switches_a_rate_in_the_right_part(tmp_path):
+    """A rate that stops at day 4.5, inside the third step of 2 days, runs for 4.5 days."""
+    kinetics = pd.DataFrame({"rate": ["CO2(g)"], "m0": [0.01], "formula": ["CO2 1"], "parm1": [1e-9]})
+    # PHREEQC reads the time at the start of a part, so the limit sits just before day 4.5
+    rates = ("RATES\nCO2(g)\n-start\n10 rate = PARM(1)\n"
+             f"20 IF TOTAL_TIME > {4.5 * 86400.0 - 1.0} THEN rate = 0\n30 SAVE rate*TIME\n-end\nEND\n")
+    _run(tmp_path, nstp=5, dt=2.0, kinetics=kinetics, rates=rates, substeps=4)
+    left = pd.read_csv(tmp_path / "sout_recirculating_column.csv")["kinetic_moles_CO2(g)"].to_numpy()
+    days = (0.01 * 1000.0 * VOLUME - left) / (1e-9 * 86400.0 * 1000.0 * VOLUME)
+    print(f"days the rate ran: {days}")
+    assert days == pytest.approx([2.0, 4.0, 4.5, 4.5, 4.5], rel=1e-3)

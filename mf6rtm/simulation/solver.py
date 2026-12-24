@@ -829,13 +829,14 @@ class Mf6RTM(object):
                 if self.ddmt is not None:
                     # immobile water: CIMNEW -> PhreeqcRM -> CIMNEW, before MF6 finalizes the step
                     self.ddmt.react(dt_react, ctime + dt)
-                dt_react = 0.0
 
                 self._set_conc_at_previous_kstep(mf6_conc_m3_array)
 
             if self.recirculating_column is not None:
                 # the reservoir mixes every step and reacts when the grid does
-                self.recirculating_column.end_step(react=reactive_tstep)
+                self.recirculating_column.end_step(react=reactive_tstep, dt_react=dt_react)
+            if reactive_tstep:
+                dt_react = 0.0
             self.mf6api.finalize_time_step()
             ctime = self._set_ctime()  # update the current time tracking
             etime = self._set_etime()

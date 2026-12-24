@@ -13,8 +13,8 @@ Conventions
   ``flow_to_column`` leaves it.
 * The reservoir volume follows the two flows. Nothing else adds or removes water.
 * :class:`ReservoirChemistry` works in PhreeqcRM units (mol/L, no charge offset).
-* Output: ``sout_recirculating_column.csv`` (selected output of the reservoir, one row
-  per reacting step) and ``recirculating_column_budget.csv`` (moles per step and component).
+* Output: ``sout_recirculating_column.csv`` (selected output of the reservoir and the
+  total moles left of each kinetic reactant, one row per reacting step) and ``recirculating_column_budget.csv`` (moles per step and component).
 """
 
 from __future__ import annotations
@@ -42,6 +42,8 @@ _OUTLET_TYPES = ("CHD", "GHB", "DRN", "WEL")
 _DEFAULT_OUTPUT_VARS = (("SolutionProperties", "true"), ("SolutionTotalMolalities", "true"))
 SOUT_FILE = "sout_recirculating_column.csv"
 BUDGET_FILE = "recirculating_column_budget.csv"
+# mol/m3; smaller values below zero are rounding
+_NEGATIVE_TOLERANCE = 1.0e-9
 _BUDGET_COLUMNS = ("from_column", "to_column", "reaction", "stored")
 
 
@@ -146,6 +148,27 @@ def budget(
     }
 
 
+def _read_kinetics_m0(phinp: str | Path, number: int) -> dict:
+    """Names and starting moles of the rates in one KINETICS block of a PHREEQC input."""
+    m0, name, inside = {}, None, False
+    for line in Path(phinp).read_text().splitlines():
+        words = line.split("#")[0].split()
+        if not words:
+            continue
+        if not inside:
+            inside = [w.upper() for w in words[:2]] == ["KINETICS", str(number)]
+        elif words[0].upper() == "END":
+            break
+        elif words[0] == "-m0":
+            m0[name] = float(words[1])
+        elif not words[0].startswith("-"):
+            name = words[0]
+            m0[name] = 1.0  # PHREEQC's default
+    if not m0:
+        raise ValueError(f"Recirculating column: no KINETICS {number} block with rates in {phinp}.")
+    return m0
+
+
 class ReservoirChemistry:
     """One-cell PhreeqcRM holding the reservoir water.
 
@@ -171,11 +194,25 @@ class ReservoirChemistry:
         written in the grid's ``mf6rtm.yaml``, so that the reservoir reports
         what the grid cells report. Default is the solution properties and
         total molalities.
+    kinetics_block : int, optional
+        Number of the KINETICS block of the reservoir, with moles per litre of
+        water at the start volume. Its moles carry over from one :meth:`react`
+        to the next; the phases are refilled instead.
+    volume : float, optional
+        Start volume in m3; needed with ``kinetics_block``. A rate reads the
+        current volume as ``CALC_VALUE("reservoir_volume")``.
 
     Attributes
     ----------
     components : list of str
         Component names, in PhreeqcRM order.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the database or the PHREEQC input is missing.
+    ValueError
+        If ``kinetics_block`` comes without a volume or is not in the input.
     """
 
     def __init__(
@@ -186,12 +223,22 @@ class ReservoirChemistry:
         phases_block: int | None = None,
         componenth2o: bool = False,
         output_vars: list[tuple[str, str]] | None = None,
+        kinetics_block: int | None = None,
+        volume: float | None = None,
     ) -> None:
         for path in (database, phinp):
             if not Path(path).is_file():
                 raise FileNotFoundError(f"Recirculating column: file not found: {path}")
         self.solution = solution
         self.phases_block = phases_block
+        self._m0 = {}
+        if kinetics_block is not None:
+            if volume is None:
+                raise ValueError("Recirculating column: a reservoir with rates needs its start volume.")
+            self._m0 = _read_kinetics_m0(phinp, kinetics_block)
+        # moles per litre of reservoir water: the PHREEQC cell always holds 1 L
+        self._moles = dict(self._m0)
+        self._volume = volume
         # built from a PhreeqcRM YAML, as the grid cells are: the output switches only exist there
         setup = phreeqcrm.YAMLPhreeqcRM()
         setup.YAMLSetGridCellCount(1)
@@ -200,6 +247,7 @@ class ReservoirChemistry:
         setup.YAMLUseSolutionDensityVolume(False)
         setup.YAMLSetUnitsSolution(2)  # mol/L
         setup.YAMLSetUnitsPPassemblage(1)  # mol/L of water
+        setup.YAMLSetUnitsKinetics(1)  # mol/L of water
         setup.YAMLSetPorosity([1.0])
         setup.YAMLSetRepresentativeVolume([1.0])
         setup.YAMLLoadDatabase(str(Path(database).resolve()))
@@ -223,11 +271,56 @@ class ReservoirChemistry:
         utils.check_phreeqcrm_status(rm, rm.RunCells(), "RunCells")
         rm.SetCurrentSelectedOutputUserNumber(rm.GetNthSelectedOutputUserNumber(0))
         self._columns = [str(h) for h in rm.GetSelectedOutputHeadings()]
+        if kinetics_block is not None:
+            self._add_kinetics(kinetics_block)
 
-    def _reset(self, with_phases: bool = True) -> None:
-        """Put back the start solution and full phase amounts."""
+    def _add_kinetics(self, number: int) -> None:
+        """Put the rates in the cell and report their moles in an output block of their own."""
+        self._reset(kinetics_block=number)
+        blocks = [self.rm.GetNthSelectedOutputUserNumber(i) for i in range(self.rm.GetSelectedOutputCount())]
+        self._output_block = blocks[0]
+        # numbered last, so that the first block stays the one that is reported
+        self._moles_block = max(blocks) + 1
+        headings = " ".join(f"m{i}" for i in range(len(self._m0)))
+        moles = ", ".join(f'KIN("{name}")' for name in self._m0)
+        self._run_string(f"SELECTED_OUTPUT {self._moles_block}\n-reset false\n"
+                         f"USER_PUNCH {self._moles_block}\n-headings {headings}\n10 PUNCH {moles}\nEND\n")
+        self._write_volume()
+
+    def _run_string(self, text: str) -> None:
+        """Run PHREEQC input in the reservoir cell."""
+        utils.check_phreeqcrm_status(self.rm, self.rm.RunString(True, False, False, text), "RunString")
+
+    def _write_volume(self) -> None:
+        """Give the rates the current reservoir volume."""
+        self._run_string(utils.reservoir_volume_block(self._volume))
+
+    def _change_volume(self, volume: float) -> None:
+        """Rescale the moles per litre, so the total does not change when the reservoir gains or loses water."""
+        factor = self._volume / volume
+        self._volume = volume
+        self._moles = {name: float(m * factor) for name, m in self._moles.items()}
+        self._m0 = {name: float(m * factor) for name, m in self._m0.items()}
+        text = "KINETICS_MODIFY 0\n"
+        for name, m in self._moles.items():
+            text += f"-component {name}\n-m {m!r}\n-m0 {self._m0[name]!r}\n"
+        self._run_string(text + "END\n")
+        self._write_volume()
+
+    def _read_moles(self) -> None:
+        """Read what is left of each kinetic reactant after a reaction."""
+        self.rm.SetCurrentSelectedOutputUserNumber(self._moles_block)
+        self._moles = dict(zip(self._m0, (float(m) for m in self.rm.GetSelectedOutput())))
+        self.rm.SetCurrentSelectedOutputUserNumber(self._output_block)
+
+    def _reset(self, with_phases: bool = True, kinetics_block: int = -1) -> None:
+        """Put back the start solution and full phase amounts.
+
+        Kinetic moles carry over, unless ``kinetics_block`` puts a block in.
+        """
         ic1 = [-1] * 7
         ic1[0] = self.solution
+        ic1[6] = kinetics_block
         if with_phases and self.phases_block is not None:
             ic1[1] = self.phases_block
         status = self.rm.InitialPhreeqc2Module(ic1)
@@ -237,8 +330,13 @@ class ReservoirChemistry:
         """Component concentrations of the start solution, in mol/L."""
         return self._start.copy()
 
-    def react(self, conc: np.ndarray, where: str = "") -> np.ndarray:
-        """Bring the water to equilibrium with the reservoir's phases.
+    def kinetic_moles(self) -> dict:
+        """Total moles of each kinetic reactant in the reservoir, by rate name."""
+        return {name: m * utils.concentration_l_to_m3(self._volume) for name, m in self._moles.items()}
+
+    def react(self, conc: np.ndarray, where: str = "", dt: float = 0.0, volume: float | None = None,
+              time: float | None = None) -> np.ndarray:
+        """Bring the water to equilibrium with the reservoir's phases and run its rates.
 
         Parameters
         ----------
@@ -246,6 +344,15 @@ class ReservoirChemistry:
             Component concentrations of the mixed water, in mol/L.
         where : str, optional
             Step label for the error message, for example ``"step 12 (period 1)"``.
+        dt : float, optional
+            Time the rates run over, in seconds. Without rates it plays no part.
+        volume : float, optional
+            Reservoir volume now, in m3. Default is the volume of the last call.
+            Without rates it plays no part.
+        time : float, optional
+            Run time at the end of ``dt``, in seconds. A rate reads it as
+            ``TOTAL_TIME``, which runs from ``time - dt`` to ``time``. Default
+            is ``dt``, as if the run starts here.
 
         Returns
         -------
@@ -259,14 +366,18 @@ class ReservoirChemistry:
         """
         # every step starts with full phase amounts, so the air never runs out
         self._reset()
+        if self._m0 and volume is not None and volume != self._volume:
+            self._change_volume(volume)
         self.rm.SetConcentrations(list(np.asarray(conc, dtype=float)))
-        self.rm.SetTime(0.0)
-        self.rm.SetTimeStep(0.0)  # equilibrium only: the step length plays no part
+        self.rm.SetTime(float(dt if time is None else time))
+        self.rm.SetTimeStep(float(dt) if self._m0 else 0.0)  # equilibrium alone takes no time
         self.rm.SetSelectedOutputOn(True)
         status = self.rm.RunCells()
         if status is not None and status < 0:
             at = f" at {where}" if where else ""
             raise RuntimeError(f"Recirculating column reservoir did not converge{at}.\n{self.rm.GetErrorString()}")
+        if self._m0:
+            self._read_moles()
         return np.array(self.rm.GetConcentrations(), dtype=float)
 
     def output_columns(self) -> list[str]:
@@ -295,7 +406,8 @@ class RecirculatingColumn:
         The reactive transport instance (MODFLOW 6 API, grid PhreeqcRM, settings).
     settings : dict
         The ``recirculating_column`` section of ``mf6rtm.toml``: ``inlet``,
-        ``outlet``, ``volume``, ``solution`` and, optionally, ``phases_block``.
+        ``outlet``, ``volume``, ``solution`` and, optionally, ``phases_block``,
+        ``kinetics_block`` and ``substeps``.
 
     Attributes
     ----------
@@ -315,6 +427,8 @@ class RecirculatingColumn:
         self.volume = float(settings["volume"])
         self.solution = int(settings["solution"])
         self.phases_block = settings.get("phases_block")
+        self.kinetics_block = settings.get("kinetics_block")
+        self.substeps = int(settings.get("substeps", 1))
         self.chemistry = None
         self.conc = None
         self.last_budget = None
@@ -325,6 +439,12 @@ class RecirculatingColumn:
     # ------------------------------------------------------------------ prepare
     def prepare(self) -> None:
         """Check the flow packages, build the reservoir chemistry and set the starting water."""
+        if self.substeps < 1:
+            raise ValueError(f"Recirculating column substeps must be a whole number of 1 or more, got {self.substeps}.")
+        timing = self.mf6rtm.config.reactive["timing"]
+        if self.substeps > 1 and timing != "all":
+            raise ValueError("Recirculating column substeps above 1 needs reactions at every time step; "
+                             f"set the reactive timing to 'all' (now '{timing}') or substeps to 1.")
         version = str(self.mf6rtm.mf6api.get_version())
         numbers = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
         if numbers is None or tuple(int(n) for n in numbers.groups()) < _MIN_MODFLOW:
@@ -399,7 +519,8 @@ class RecirculatingColumn:
         if not database.is_absolute():
             database = wd / database
         return ReservoirChemistry(database, wd / "phinp.dat", self.solution, self.phases_block,
-                                  componenth2o="H2O" in self.components, output_vars=self._grid_output_vars())
+                                  componenth2o="H2O" in self.components, output_vars=self._grid_output_vars(),
+                                  kinetics_block=self.kinetics_block, volume=self.volume)
 
     def _grid_output_vars(self) -> list[tuple[str, str]] | None:
         """The output switches of the grid cells, from the run folder's ``mf6rtm.yaml``."""
@@ -417,8 +538,9 @@ class RecirculatingColumn:
         wd = Path(self.mf6rtm.wd)
         self._sout_columns = list(self.chemistry.output_columns())
         has_time = any("time" in c.lower() for c in self._sout_columns)
+        moles = [f"kinetic_moles_{name}" for name in self.chemistry.kinetic_moles()]
         with open(wd / SOUT_FILE, "w", newline="") as file:
-            csv.writer(file).writerow(([] if has_time else ["time_d"]) + self._sout_columns)
+            csv.writer(file).writerow(([] if has_time else ["time_d"]) + self._sout_columns + moles)
         with open(wd / BUDGET_FILE, "w", newline="") as file:
             csv.writer(file).writerow(["time_d", "component", "volume", *_BUDGET_COLUMNS])
 
@@ -434,6 +556,7 @@ class RecirculatingColumn:
             output = self.chemistry.selected_output()
             has_time = any("time" in c.lower() for c in self._sout_columns)
             values = [time if "time" in c.lower() else output[c] for c in self._sout_columns]
+            values += self.chemistry.kinetic_moles().values()
             with open(wd / SOUT_FILE, "a", newline="") as file:
                 csv.writer(file).writerow(values if has_time else [time, *values])
 
@@ -498,25 +621,63 @@ class RecirculatingColumn:
             self._check_charge("outlet water", conc_from_column, where=where)
         self._step = (flow_from_column, conc_from_column, flow_to_column, conc_to_column, dt, where)
 
-    def end_step(self, react: bool = True) -> None:
+    def end_step(self, react: bool = True, dt_react: float = 0.0) -> None:
         """Mix the step into the reservoir and react it. Call it before ``finalize_time_step``.
+
+        With ``substeps`` above 1 the step is split into equal parts. Each part
+        mixes its share of the water and then reacts for its share of the time.
 
         Parameters
         ----------
         react : bool, optional
             Whether the grid cells react in this step. When they do not, the
             reservoir only mixes and PHREEQC is not called.
+        dt_react : float, optional
+            Time since the last reaction step, in model time units: how long the
+            reservoir's rates run.
         """
         flow_from_column, conc_from_column, flow_to_column, conc_to_column, dt, where = self._step
-        volume, mixed = mix(self.volume, self.conc, flow_from_column, conc_from_column,
-                            flow_to_column, conc_to_column, dt, where=where)
-        reacted = mixed
-        if react:
-            reacted = self._from_phreeqcrm(self.chemistry.react(self._to_phreeqcrm(mixed), where=where))
-        self._check_charge("reservoir", reacted, where=where)
-        # the budget holds the real charge, without the offset MODFLOW 6 carries
+        ctime = float(self.mf6rtm.ctime)  # still the start of this step
         offset = self._offset()
-        self.last_budget = budget(volume, mixed - offset, reacted - offset, flow_from_column,
-                                  conc_from_column - offset, flow_to_column, conc_to_column - offset, dt)
+        # the whole step at once: stops when the step takes more water than the reservoir holds
+        _, whole = mix(self.volume, self.conc, flow_from_column, conc_from_column,
+                       flow_to_column, conc_to_column, dt, where=where)
+        lowest = np.minimum(np.minimum(self.conc, whole), 0.0) - _NEGATIVE_TOLERANCE
+
+        parts = self.substeps if react else 1
+        volume, reacted, reaction = self.volume, self.conc, 0.0
+        for part in range(1, parts + 1):
+            at = where if parts == 1 else f"{where}, part {part} of {parts}"
+            volume, mixed = mix(volume, reacted, flow_from_column, conc_from_column,
+                                flow_to_column, conc_to_column, dt / parts, where=at)
+            if parts > 1:
+                self._check_negative(mixed, lowest, at)
+            reacted = mixed
+            if react:
+                seconds = dt_react / parts / self.mf6rtm.time_conversion
+                end = (ctime + dt * part / parts) / self.mf6rtm.time_conversion
+                reacted = self._from_phreeqcrm(
+                    self.chemistry.react(self._to_phreeqcrm(mixed), where=at, dt=seconds, volume=volume, time=end))
+            self._check_charge("reservoir", reacted, where=at)
+            # the budget holds the real charge, without the offset MODFLOW 6 carries
+            row = budget(volume, mixed - offset, reacted - offset, flow_from_column,
+                         conc_from_column - offset, flow_to_column, conc_to_column - offset, dt)
+            reaction = reaction + row["reaction"]
+        self.last_budget = {**row, "reaction": reaction}
         self.volume, self.conc = volume, reacted
-        self._write_step(float(self.mf6rtm.ctime) + dt, reacted=react)
+        self._write_step(ctime + dt, reacted=react)
+
+    def _check_negative(self, mixed: np.ndarray, lowest: np.ndarray, where: str) -> None:
+        """Stop when a part of the step takes out more of a component than a rate has left.
+
+        The column took its water at the concentration from the start of the
+        step, so every part gives the same amount, however fast the rate is.
+        Values that are negative without the split are let through, as is the charge.
+        """
+        for i, component in enumerate(self.components):
+            if i != self._charge and mixed[i] < lowest[i]:
+                raise ValueError(
+                    f"Recirculating column: {component} in the reservoir would go below zero ({mixed[i]:.4g} mol/m3) "
+                    f"at {where}. The reservoir uses it up faster than the step allows for the water the column "
+                    "has already taken. Use shorter MODFLOW 6 time steps."
+                )

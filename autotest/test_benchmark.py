@@ -33,7 +33,7 @@ src_path = env_path / f"{bin_path}"
 
 def build_mf6_1d_injection_model(mup3d, nper, tdis_rc, length_units, time_units, nlay, nrow, ncol, delr, delc,
                                  top, botm, wel_spd, chdspd, prsity, k11, k33, dispersivity, icelltype, hclose, 
-                                 strt, rclose, relax, nouter, ninner):
+                                 strt, rclose, relax, nouter, ninner, scheme="tvd"):
 
     #####################        GWF model           #####################
     gwfname = 'gwf'
@@ -206,7 +206,7 @@ def build_mf6_1d_injection_model(mup3d, nper, tdis_rc, length_units, time_units,
         print('--- Building ADV package ---')
         adv = flopy.mf6.ModflowGwtadv(
             gwt,
-            scheme="tvd",
+            scheme=scheme,
         )
 
         # Instantiating MODFLOW 6 transport dispersion package
@@ -1842,8 +1842,12 @@ if __name__ == '__main__':
 
 
 # ---------------------------------------------------------------- recirculating column
-def _calcite_column(ws, recirculate, nstp, dt=3.0):
-    """1 m calcite column of 10 cells; with ``recirculate`` its outflow returns through a reservoir open to air."""
+def _calcite_column(ws, recirculate, nstp, dt=3.0, dispersivity=0.01, scheme="tvd", kinetics=None,
+                    rates=None):
+    """1 m calcite column of 10 cells; with ``recirculate`` its outflow returns through a reservoir open to air.
+
+    With ``kinetics`` and its RATES block, CO2 enters the reservoir at a rate and only O2 is at equilibrium.
+    """
     import warnings
 
     import phreeqcrm
@@ -1854,24 +1858,32 @@ def _calcite_column(ws, recirculate, nstp, dt=3.0):
         "block": [1, 1, 2, 2], "element": ["Na", "Cl", "Na", "Cl"], "conc": [1e-3] * 4}))
     calcite = mup3d.EquilibriumPhases(pd.DataFrame({"block": [1], "phase": ["Calcite"], "si": [0.0], "m0": [0.1]}), ic=1)
     air = pd.DataFrame({"phase": ["CO2(g)", "O2(g)"], "si": [-3.4, -0.68], "m0": [10.0, 10.0]})
+    if kinetics is not None:
+        air = air[air["phase"] == "O2(g)"]
 
     model = mup3d.Mup3d("calcite", solutions, nlay, nrow, ncol)
     model.set_wd(ws)
     model.set_database(os.path.join(databasews, "phreeqc.dat"))
     model.set_charge_offset(offset)
     model.set_equilibrium_phases(calcite)
+    if rates is not None:
+        os.makedirs(ws, exist_ok=True)
+        postfix = os.path.join(ws, "rates.phqr")
+        Path(postfix).write_text(rates)
+        model.set_postfix(postfix)
     if recirculate:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            model.set_recirculating_column(inlet="wel", outlet="CHD", volume=0.15, solution=2, phases=air)
+            model.set_recirculating_column(inlet="wel", outlet="CHD", volume=0.15, solution=2, phases=air,
+                                          kinetics=kinetics)
     model.initialize()
     wellchem = mup3d.ChemStress("wel")
     wellchem.set_spd([2])
     model.set_chem_stress(wellchem)
     build_mf6_1d_injection_model(
         model, 1, [(nstp * dt, nstp, 1.0)], "meters", "days", nlay, nrow, ncol, 0.1, 1.0, 1.0, 0.0,
-        [[(0, 0, 0), flow] + list(model.wel.data[0])], [[(0, 0, ncol - 1), 1.0]], prsity, 1.0, 1.0, 0.01, 0,
-        1e-10, np.ones((nlay, nrow, ncol)), 1e-10, 1.0, 100, 300)
+        [[(0, 0, 0), flow] + list(model.wel.data[0])], [[(0, 0, ncol - 1), 1.0]], prsity, 1.0, 1.0, dispersivity, 0,
+        1e-10, np.ones((nlay, nrow, ncol)), 1e-10, 1.0, 100, 300, scheme=scheme)
     assert model.run(libname=lib_name, charge_offset=offset)
 
     # the answer PHREEQC gives with no transport: the start water with calcite and air at equilibrium
@@ -1938,3 +1950,298 @@ def test_recirculating_column_calcite_open_to_air(tmp_path):
     last = grid[grid["time_d"] == grid["time_d"].max()]
     assert (last[columns["pH"]] > 9.5).all()
     assert (last[columns["Ca"]] < 0.5 * reference["Ca"]).all()
+
+
+def _phreeqc_alone(folder, script):
+    """Run a script in PHREEQC with no mf6rtm code; return the numbers of its USER_PRINT lines marked @@."""
+    import phreeqcrm
+
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "reference.pqi")
+    Path(path).write_text(script)
+    rm = phreeqcrm.PhreeqcRM(1, 1)
+    rm.SetScreenOn(False)
+    rm.SetFilePrefix(os.path.join(folder, "reference"))
+    rm.OpenFiles()
+    rm.SetPrintChemistryOn(False, True, False)
+    utils.check_phreeqcrm_status(rm, rm.LoadDatabase(os.path.join(databasews, "phreeqc.dat")), "LoadDatabase")
+    utils.check_phreeqcrm_status(rm, rm.RunFile(False, True, False, path), "RunFile")
+    rm.CloseFiles()
+    lines = Path(folder, "reference.chem.txt").read_text().splitlines()
+    return np.array([[float(v) for v in line.split("@@")[1].split()] for line in lines if line.strip().startswith("@@")])
+
+
+def test_recirculating_reservoir_first_order_rate(tmp_path):
+    """Recirculating column reservoir alone: a solute that decays at 0.1 per day for 10 days, with no flow.
+
+    References: exp(-kt), and PHREEQC alone with the same rate and database in one batch.
+    Limit: 0.01% at every step.
+    """
+    from mf6rtm.simulation.recirculating_column import ReservoirChemistry
+
+    k, days = 0.1, np.arange(1, 11)
+    solution = "SOLUTION 1\n units mol/kgw\n Na 1e-3\n Cl 1e-3\n"
+    kinetics = "KINETICS 1\n Halite\n -formula NaCl 1\n -m0 0\n"
+    rates = f"RATES\n Halite\n -start\n 10 SAVE -{k}/86400*TOT(\"Cl\")*TOT(\"water\")*TIME\n -end\n"
+
+    phinp = tmp_path / "phinp.dat"
+    phinp.write_text(f"{solution}END\n{kinetics}END\n{rates}END\n")
+    reservoir = ReservoirChemistry(os.path.join(databasews, "phreeqc.dat"), phinp, solution=1,
+                                   kinetics_block=1, volume=0.15)
+    chloride = reservoir.components.index("Cl")
+    water = reservoir.start_concentrations()
+    start = water[chloride]
+    left, precipitated = [], []
+    for _ in days:
+        water = reservoir.react(water, dt=86400.0)
+        left.append(water[chloride] / start)
+        precipitated.append(reservoir.kinetic_moles()["Halite"])
+
+    script = (f"{rates}{solution}{kinetics} -steps {days[-1] * 86400} in {len(days)} steps\n"
+              "INCREMENTAL_REACTIONS true\nUSER_PRINT\n 10 PRINT \"@@\", TOTAL_TIME/86400, TOT(\"Cl\")/1e-3\n"
+              "PRINT\n -reset false\n -user_print true\nEND\n")
+    batch = _phreeqc_alone(tmp_path / "phreeqc", script)[-len(days):]
+    np.testing.assert_allclose(batch[:, 0], days, rtol=1e-6)
+
+    exact = np.exp(-k * days)
+    np.testing.assert_allclose(left, exact, rtol=1e-4, err_msg="exp(-kt)")
+    np.testing.assert_allclose(left, batch[:, 1], rtol=1e-4, err_msg="PHREEQC batch")
+    # what left the water is in the kinetic moles of the whole reservoir, 150 L
+    np.testing.assert_allclose(precipitated, 150.0 * start * (1.0 - np.array(left)), rtol=1e-6)
+
+
+def _reservoir_steady_value(folder, substeps, loss, days=4.0, dt=0.1):
+    """Cl of a 6.6 L reservoir fed at 4.5 L/day, as a share of the Cl it is fed, at the end and one step before."""
+    from types import SimpleNamespace
+
+    from mf6rtm.simulation.recirculating_column import RecirculatingColumn, ReservoirChemistry
+
+    folder.mkdir()
+    (folder / "phinp.dat").write_text(
+        "SOLUTION 1\n units mol/kgw\n Na 1e-3\n Cl 1e-3\nEND\nKINETICS 1\n Halite\n -formula NaCl 1\n -m0 0\nEND\n"
+        f"RATES\n Halite\n -start\n 10 SAVE -{loss}/86400*TOT(\"Cl\")*TOT(\"water\")*TIME\n -end\nEND\n")
+    # no MODFLOW 6: the flows and the feed water are given by hand
+    run = SimpleNamespace(wd=folder, ctime=0.0, time_conversion=1.0 / 86400.0, charge_offset=1.0)
+    reservoir = RecirculatingColumn(run, {"inlet": "in", "outlet": "out", "volume": 6.6e-3, "solution": 1,
+                                          "kinetics_block": 1, "substeps": substeps})
+    reservoir.chemistry = ReservoirChemistry(os.path.join(databasews, "phreeqc.dat"), folder / "phinp.dat",
+                                             solution=1, kinetics_block=1, volume=6.6e-3)
+    reservoir.components = [str(c) for c in reservoir.chemistry.components]
+    reservoir._charge = reservoir.components.index("Charge")
+    chloride = reservoir.components.index("Cl")
+    feed = reservoir._from_phreeqcrm(reservoir.chemistry.start_concentrations())
+    reservoir.conc = feed.copy()
+    reservoir._start_files()
+    shares = []
+    for step in range(round(days / dt)):
+        run.ctime = step * dt
+        reservoir._step = (4.5e-3, feed, 4.5e-3, reservoir.conc.copy(), dt, f"step {step + 1}")
+        reservoir.end_step(react=True, dt_react=dt)
+        shares.append(reservoir.conc[chloride] / feed[chloride])
+    return shares[-1], shares[-2]
+
+
+def test_recirculating_reservoir_substeps_steady_value(tmp_path):
+    """Recirculating column reservoir alone: fed at a constant concentration, with a loss of 10 per day.
+
+    Reference: the exact steady value q / (q + k), with q = 4.5 / 6.6 per day.
+    With steps of 0.1 day the split of each step decides the error: 40% low with 1 part, and
+    it must be below 5% with 10 parts.
+    """
+    loss, renewal = 10.0, 4.5 / 6.6
+    exact = renewal / (renewal + loss)
+    error = {}
+    for substeps in (1, 10):
+        value, before = _reservoir_steady_value(tmp_path / str(substeps), substeps, loss)
+        assert value == pytest.approx(before, rel=1e-6)  # it is steady
+        error[substeps] = value / exact - 1.0
+        print(f"substeps {substeps}: {value:.5f}, exact {exact:.5f}, error {error[substeps]:.2%}")
+    assert error[1] == pytest.approx(-0.40, abs=0.01)
+    assert abs(error[10]) < 0.05
+
+
+def _calcite_loop_in_phreeqc(folder, nstp, rates, dt=3.0):
+    """The calcite column and its reservoir in PHREEQC alone; pH, Ca and C(4) per step, outlet and reservoir."""
+    ncol, flow, cell_water, volume = 10, 0.03, 0.03, 0.15
+    # MODFLOW 6's implicit upstream scheme without dispersion: each cell mixes its old water with
+    # the new water of the cell before it. 100 + i is the water of cell i before it reacts.
+    courant = flow * dt / cell_water
+    old, new = 1.0 / (1.0 + courant), courant / (1.0 + courant)
+    taken = flow * dt / volume
+    script = [rates, "PRINT\n -reset false\n -user_print true\nUSER_PRINT\n"
+              ' 10 PRINT "@@", -LA("H+"), TOT("Ca"), TOT("C(4)")\n'
+              f"SOLUTION 0-{ncol}\n units mol/kgw\n Na 1e-3\n Cl 1e-3\n"
+              f"EQUILIBRIUM_PHASES 1-{ncol}\n Calcite 0 0.1\n"
+              "END\n"]
+    # the column starts at equilibrium with calcite, the reservoir (solution 0) as typed
+    script += [f"USE solution {i}\nUSE equilibrium_phases {i}\nSAVE solution {i}\nSAVE equilibrium_phases {i}\nEND\n"
+               for i in range(1, ncol + 1)]
+    step = []
+    for i in range(1, ncol + 1):
+        before = 0 if i == 1 else 100 + i - 1
+        step.append(f"MIX 1\n {i} {old!r}\n {before} {new!r}\nSAVE solution {100 + i}\nEND\n")
+    step += [f"USE solution {100 + i}\nUSE equilibrium_phases {i}\n"
+             f"SAVE solution {i}\nSAVE equilibrium_phases {i}\nEND\n" for i in range(1, ncol + 1)]
+    # the reservoir gets the outlet water before that cell reacts, then reacts over the step
+    step.append(f"MIX 1\n 0 {1.0 - taken!r}\n {100 + ncol} {taken!r}\n"
+                "EQUILIBRIUM_PHASES 200\n O2(g) -0.68 10\n"
+                "KINETICS 200\n CO2(g)\n -formula CO2 1\n -m0 10\n -parms 0.2\n"
+                f" -steps {dt * 86400}\nSAVE solution 0\nEND\n")
+    rows = _phreeqc_alone(folder, "".join(script + step * nstp))
+    per_step = 2 * ncol + 1
+    rows = rows[-nstp * per_step:].reshape(nstp, per_step, 3)
+    return {"outlet": rows[:, per_step - 2], "reservoir": rows[:, per_step - 1]}
+
+
+def test_recirculating_column_co2_at_a_rate(tmp_path):
+    """Recirculating column: the calcite column, with CO2 entering the reservoir at kLa 0.2 per day.
+
+    Reference: PHREEQC alone, same database, running the whole loop step by step: MIX for the
+    transport, KINETICS in the reservoir, then back to the inlet. Compared at every step, at the
+    outlet and in the reservoir, because the end state would look right even with a wrong rate.
+    Limits: pH 0.002, Ca and C 0.1%. The reference uses the same steps and the same upstream scheme,
+    so this checks the rate and the loop, not the transport or the error of long steps.
+    """
+    nstp = 300
+    # exchange with air: kLa * (CO2 at 10^-3.4 atm - CO2 in the water), per kg of water
+    rates = ("RATES\n CO2(g)\n -start\n 10 at_air = 10^(LK_PHASE(\"CO2(g)\") - 3.4)\n"
+             " 20 SAVE PARM(1)/86400*(at_air - MOL(\"CO2\"))*TOT(\"water\")*TIME\n -end\nEND\n")
+    kinetics = pd.DataFrame({"rate": ["CO2(g)"], "m0": [10.0], "formula": ["CO2 1"], "parm1": [0.2]})
+    model, _ = _calcite_column(tmp_path / "loop", recirculate=True, nstp=nstp, dispersivity=0.0,
+                               scheme="upstream", kinetics=kinetics, rates=rates)
+    reference = _calcite_loop_in_phreeqc(tmp_path / "phreeqc", nstp, rates)
+
+    grid = pd.read_csv(os.path.join(model.wd, "sout.csv"))
+    run = {"outlet": grid[grid["cell"] == grid["cell"].max()],
+           "reservoir": pd.read_csv(os.path.join(model.wd, "sout_recirculating_column.csv"))}
+    columns = ["solution_ph", "solution_total_molality_Ca", "solution_total_molality_C(4)"]
+    for where, rows in run.items():
+        values = rows[rows["time_d"] > 0.0][columns].to_numpy()
+        assert values.shape == (nstp, 3), where
+        np.testing.assert_allclose(values[:, 0], reference[where][:, 0], atol=0.002, err_msg=f"pH, {where}")
+        for i, name in ((1, "Ca"), (2, "C")):
+            np.testing.assert_allclose(values[:, i], reference[where][:, i], rtol=0.001, err_msg=f"{name}, {where}")
+
+
+# O2 enters the reservoir through a fixed surface and is used up in the column
+O2_RATES = """RATES
+ O2(g)
+ -start
+ 10 at_air = 10^(LK_PHASE("O2(g)") - 0.68)
+ 20 SAVE PARM(1)/86400/CALC_VALUE("reservoir_volume")*(at_air - MOL("O2"))*TOT("water")*TIME
+ -end
+ Pyrite
+ -start
+ 10 SAVE PARM(1)/86400*MOL("O2")*TOT("water")*TIME
+ -end
+SELECTED_OUTPUT 1
+ -reset false
+USER_PUNCH 1
+ -headings O2
+ 10 PUNCH MOL("O2")
+END
+"""
+# m3 and days: 2 L of pore water in 10 cells, and a reservoir that starts at 6.6 L
+O2_NCOL, O2_NSTP, O2_DT = 10, 200, 0.1
+O2_VOLUME, O2_FLOW, O2_CELL_WATER = 6.6e-3, 4.5e-3, 2.0e-4
+O2_RETURNED, O2_EXCHANGE, O2_USE = 0.97, 0.01, 2.0
+
+
+def _shrinking_reservoir_by_hand(react_steps, substeps=1):
+    """Volume, and O2 in the reservoir and at the outlet as a share of air-saturated water, per step.
+
+    Plain arithmetic: MODFLOW 6's implicit upstream scheme, then the exact answer of each first-order rate.
+    With ``substeps`` the reservoir mixes and reacts in that many equal parts of each step.
+    """
+    courant = O2_FLOW * O2_DT / O2_CELL_WATER
+    column, reservoir, volume, waited = np.zeros(O2_NCOL), 0.0, O2_VOLUME, 0.0
+    rows = []
+    for step in range(1, O2_NSTP + 1):
+        before = reservoir
+        for i in range(O2_NCOL):
+            column[i] = (column[i] + courant * before) / (1.0 + courant)
+            before = column[i]
+        waited += O2_DT
+        gained, taken = O2_RETURNED * O2_FLOW * O2_DT / substeps, O2_FLOW * O2_DT / substeps
+        injected = reservoir  # the column takes the water of the start of the step in every part
+        for _ in range(substeps):
+            reservoir = (volume * reservoir + gained * column[-1] - taken * injected) / (volume + gained - taken)
+            volume += gained - taken
+            if step in react_steps:
+                reservoir = 1.0 + (reservoir - 1.0) * np.exp(-O2_EXCHANGE / volume * waited / substeps)
+        if step in react_steps:
+            column = column * np.exp(-O2_USE * waited)
+            waited = 0.0
+        rows.append((volume, reservoir, column[-1]))
+    return np.array(rows)
+
+
+@pytest.mark.parametrize("react_every, substeps", [(1, 1), (3, 1), (1, 10)], ids=["all", "user_timing", "substeps"])
+def test_recirculating_column_shrinking_reservoir(tmp_path, react_every, substeps):
+    """Recirculating column: the reservoir shrinks from 6.6 to 3.9 L while O2 enters through a fixed surface.
+
+    O2 is used up in the column at 2 per day and 3% of the outflow is not returned. The air exchange
+    of 10 L/day reads the reservoir volume, so it speeds up from 1.5 to 2.6 per day.
+    Reference: plain arithmetic with the same steps and upstream scheme; only the O2 of
+    air-saturated water comes from PHREEQC. It checks the volume, the rates and the loop, not the
+    transport or the error of long steps.
+    Limits: volume 0.01% at every step, O2 0.5% of the air-saturated value at every reaction step.
+    """
+    import warnings
+
+    solutions = mup3d.Solutions(pd.DataFrame({
+        "block": [1, 1, 2, 2], "element": ["Na", "Cl", "Na", "Cl"], "conc": [1e-3] * 4}))
+    pyrite = mup3d.KineticPhases(pd.DataFrame({
+        "block": [1], "rate": ["Pyrite"], "m0": [10.0], "formula": ["O2 -1"], "parm1": [O2_USE]}), ic=1)
+    exchange = pd.DataFrame({"rate": ["O2(g)"], "m0": [10.0], "formula": ["O2 1"], "parm1": [O2_EXCHANGE]})
+
+    ncol, prsity, delr, offset = O2_NCOL + 1, 0.3, 0.1, 1.0  # the last cell only drains the 3%
+    model = mup3d.Mup3d("shrinking", solutions, 1, 1, ncol)
+    model.set_wd(tmp_path / "loop")
+    model.set_database(os.path.join(databasews, "phreeqc.dat"))
+    model.set_charge_offset(offset)
+    model.set_phases(pyrite)
+    postfix = tmp_path / "rates.phqr"
+    postfix.write_text(O2_RATES)
+    model.set_postfix(str(postfix))
+    # mf6rtm always reacts at step 1
+    react_steps = [s for s in range(1, O2_NSTP + 1) if s == 1 or s % react_every == 0]
+    if react_every > 1:
+        model.set_config(reactive={"timing": "user", "tsteps": [[1, s] for s in react_steps]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        model.set_recirculating_column(inlet="wel", outlet="wel-out", volume=O2_VOLUME, solution=2,
+                                      kinetics=exchange, substeps=substeps)
+    model.initialize()
+    wellchem = mup3d.ChemStress("wel")
+    wellchem.set_spd([2])
+    model.set_chem_stress(wellchem)
+    sim = build_mf6_1d_injection_model(
+        model, 1, [(O2_NSTP * O2_DT, O2_NSTP, 1.0)], "meters", "days", 1, 1, ncol, delr,
+        O2_CELL_WATER / (delr * prsity), 1.0, 0.0, [[(0, 0, 0), O2_FLOW] + list(model.wel.data[0])],
+        [[(0, 0, ncol - 1), 1.0]], prsity, 1.0, 1.0, 0.0, 0, 1e-10, np.ones((1, 1, ncol)), 1e-10, 1.0, 100, 300,
+        scheme="upstream")
+    # MODFLOW 6 ignores a well in a constant-head cell, so the outlet is the cell before it
+    flopy.mf6.ModflowGwfwel(sim.get_model("gwf"), pname="wel-out", filename="gwf.welout",
+                            stress_period_data=[[(0, 0, O2_NCOL - 1), -O2_RETURNED * O2_FLOW]])
+    sim.write_simulation(silent=True)
+    assert model.run(libname=lib_name, charge_offset=offset)
+
+    saturated = _phreeqc_alone(tmp_path / "phreeqc", (
+        "SOLUTION 1\n units mol/kgw\n Na 1e-3\n Cl 1e-3\nEQUILIBRIUM_PHASES 1\n O2(g) -0.68 10\n"
+        "USER_PRINT\n 10 PRINT \"@@\", MOL(\"O2\")\nPRINT\n -reset false\n -user_print true\nEND\n"))[-1, 0]
+    reference = _shrinking_reservoir_by_hand(react_steps, substeps)
+    assert reference[-1, 0] == pytest.approx(3.9e-3, rel=1e-9)
+
+    ledger = pd.read_csv(os.path.join(model.wd, "recirculating_column_budget.csv"))
+    volume = ledger[ledger["component"] == "O"]["volume"].to_numpy()
+    np.testing.assert_allclose(volume, reference[:, 0], rtol=1e-4, err_msg="volume")
+
+    # the output holds new values at reaction steps only
+    rows = np.array(react_steps) - 1
+    reservoir = pd.read_csv(os.path.join(model.wd, "sout_recirculating_column.csv"))["O2"].to_numpy()
+    grid = pd.read_csv(os.path.join(model.wd, "sout.csv"))
+    outlet = grid[grid["cell"] == O2_NCOL]["O2"].to_numpy()[-O2_NSTP:][rows]
+    for i, (name, values) in enumerate({"reservoir": reservoir, "outlet": outlet}.items(), start=1):
+        print(f"O2, {name}: at most {np.abs(values / saturated - reference[rows, i]).max():.4%} of saturated off")
+        np.testing.assert_allclose(values / saturated, reference[rows, i], rtol=0, atol=0.005, err_msg=f"O2, {name}")

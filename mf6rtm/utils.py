@@ -740,6 +740,11 @@ def generate_surface_block(surface_dict, i, equilibrate_solutions=1, options=[])
 #     script += "\nEND\n"
 #     return script
 
+def reservoir_volume_block(volume):
+    """PHREEQC block that lets a rate read the recirculating reservoir's volume (m3)."""
+    return f"CALCULATE_VALUES\nreservoir_volume\n-start\n10 SAVE {float(volume)!r}\n-end\nEND\n"
+
+
 def generate_kinetics_block(kinetics_dict, i):
     """
     Generate a KINETICS block for PHREEQC input script.

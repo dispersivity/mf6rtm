@@ -809,6 +809,7 @@ class Mup3d(object):
         self.config = MF6RTMConfig() #default config
         self.recirculating_column = None
         self._recirculating_column_phases = None
+        self._recirculating_column_kinetics = None
         self._gwt_sim = None
         self._gwt_name = None
         self._diffusion_coeff = {}
@@ -1415,6 +1416,7 @@ class Mup3d(object):
                                             *self._equilibrate_source(self.surfaces_phases))
 
         script += self._recirculating_column_block()
+        script += self._recirculating_column_kinetics_block()
 
         # add end of line before postfix
         script += utils.endmainblock
@@ -1645,7 +1647,8 @@ class Mup3d(object):
         self.config.ddmt = {"immobile_yaml": path.as_posix()}
         return self.config.ddmt
 
-    def set_recirculating_column(self, inlet, outlet, volume, solution, phases=None) -> dict:
+    def set_recirculating_column(self, inlet, outlet, volume, solution, phases=None,
+                                 kinetics=None, kinetics_settings=None, substeps=1) -> dict:
         """Recirculate the column outflow through a reservoir kept by mf6rtm.
 
         Experimental, and meant for recirculating column experiments only; its
@@ -1674,13 +1677,30 @@ class Mup3d(object):
             ``EquilibriumPhases`` without ``block``: ``phase`` is required;
             ``si``, ``m0``, ``alternative``, ``constraint`` and
             ``force_equality`` are optional. For a gas, ``si`` is log10 of its
-            partial pressure in atm. Without it the reservoir only mixes.
+            partial pressure in atm. Without phases and kinetics the reservoir
+            only mixes.
+        kinetics : pandas.DataFrame, optional
+            Kinetic reactants of the reservoir. Columns as in ``KineticPhases``
+            without ``block``: ``rate`` and ``m0`` are required; ``parm1``,
+            ``parm2``, ..., ``formula`` and ``tol`` are optional. ``m0`` is in
+            mol per litre of reservoir water at the start volume. As in the
+            grid, a rate is named after a phase or an element of the database.
+            A rate can read the reservoir volume, in m3, as
+            ``CALC_VALUE("reservoir_volume")``.
+        kinetics_settings : pandas.DataFrame, optional
+            One row with the settings of ``KineticPhases`` without ``block``:
+            any of ``note``, ``step_divide``, ``runge_kutta``,
+            ``bad_step_max``, ``cvode``, ``cvode_steps`` and ``cvode_order``.
+        substeps : int, optional
+            Number of equal parts each MODFLOW 6 time step is split into for the
+            reservoir: every part mixes and then reacts. Default is 1. More than
+            1 needs reactions at every time step (``reactive_timing="all"``).
 
         Returns
         -------
         dict
             The ``recirculating_column`` section of the configuration, without
-            the phases block number, which is set by ``initialize()``.
+            the block numbers, which are set by ``initialize()``.
 
         Raises
         ------
@@ -1688,10 +1708,11 @@ class Mup3d(object):
             If called after ``initialize()``.
         ValueError
             If called twice, if inlet and outlet are the same package, if the
-            volume is not a number above 0, if the solution is not defined, or
-            if the phases table is not valid.
+            volume is not a number above 0, if the solution is not defined, if
+            ``substeps`` is not a whole number of 1 or more, or if a phases or
+            kinetics table is not valid.
         TypeError
-            If ``phases`` is not a DataFrame.
+            If ``phases``, ``kinetics`` or ``kinetics_settings`` is not a DataFrame.
         """
         if self.components is not None:
             raise RuntimeError("Call set_recirculating_column() before model.initialize().")
@@ -1703,6 +1724,8 @@ class Mup3d(object):
         is_number = isinstance(volume, (int, float, np.integer, np.floating)) and not isinstance(volume, bool)
         if not is_number or not volume > 0:
             raise ValueError(f"Recirculating column volume must be a number above 0 (m3), got {volume!r}.")
+        if not isinstance(substeps, (int, np.integer)) or isinstance(substeps, bool) or substeps < 1:
+            raise ValueError(f"Recirculating column substeps must be a whole number of 1 or more, got {substeps!r}.")
         defined = getattr(self.solutions, 'block_numbers', None)
         if defined is None:  # dict input: solutions are numbered from 1
             defined = list(range(1, len(np.atleast_1d(next(iter(self.solutions.data.values())))) + 1))
@@ -1719,13 +1742,45 @@ class Mup3d(object):
             # the real block number is only known in initialize(), once the grid blocks are set
             _, data, extras, _ = tables.read_equilibrium_phase_tables(phases.assign(block=1))
             self._recirculating_column_phases = (data[0], extras.get(1, {}))
+        self._recirculating_column_kinetics = self._read_recirculating_column_kinetics(kinetics, kinetics_settings)
 
         warnings.warn(
             "set_recirculating_column is experimental and meant for recirculating column experiments; "
             "its inputs may change.", UserWarning, stacklevel=2)
         self.recirculating_column = {"inlet": inlet, "outlet": outlet, "volume": float(volume),
-                                     "solution": int(solution)}
+                                     "solution": int(solution), "substeps": int(substeps)}
         return dict(self.recirculating_column)
+
+    @staticmethod
+    def _read_recirculating_column_kinetics(kinetics, settings) -> tuple[dict, dict] | None:
+        """Check the reservoir's kinetics tables; return its rates and settings."""
+        if kinetics is None:
+            if settings is not None:
+                raise ValueError("Recirculating column kinetics_settings needs a kinetics table.")
+            return None
+        if not hasattr(kinetics, "columns") or "rate" not in kinetics.columns:
+            raise TypeError("Recirculating column kinetics must be a DataFrame with a 'rate' column, "
+                            f"got {type(kinetics).__name__}.")
+        if "block" in kinetics.columns:
+            raise ValueError("Recirculating column kinetics take no 'block' column; the reservoir has one block.")
+        if len(kinetics) == 0:
+            raise ValueError("Recirculating column kinetics table has no rows.")
+        if settings is not None:
+            if not hasattr(settings, "columns"):
+                raise TypeError("Recirculating column kinetics_settings must be a DataFrame, "
+                                f"got {type(settings).__name__}.")
+            if "block" in settings.columns:
+                raise ValueError("Recirculating column kinetics_settings take no 'block' column; "
+                                 "the reservoir has one block.")
+            if len(settings) != 1:
+                raise ValueError(f"Recirculating column kinetics_settings must have one row, got {len(settings)}.")
+            tables.reject_steps({}, settings)
+            settings = settings.assign(block=1)
+        # the real block number is only known in initialize(), once the grid blocks are set
+        _, data, block_settings = tables.read_kinetic_tables(kinetics.assign(block=1), settings)
+        given = block_settings.get(1, {})
+        tables.check_cvode(given, 1)
+        return data[0], given
 
     def _recirculating_column_block(self) -> str:
         """EQUILIBRIUM_PHASES block of the reservoir, numbered above the grid's blocks."""
@@ -1743,6 +1798,27 @@ class Mup3d(object):
         number = int(max(used)) + 1
         self.recirculating_column["phases_block"] = number
         return tables.equilibrium_phases_block(number, phases, extras, "recirculating column reservoir")
+
+    def _recirculating_column_kinetics_block(self) -> str:
+        """KINETICS block of the reservoir, numbered above the grid's blocks."""
+        if self.recirculating_column is None or self._recirculating_column_kinetics is None:
+            return ""
+        rates, settings = self._recirculating_column_kinetics
+        names = [name for block in ('PHASES', 'SOLUTION_MASTER_SPECIES')
+                 for name in utils.get_compound_names(self.database, block)]
+        for rate in rates:
+            if rate not in names:
+                raise ValueError(f"Recirculating column rate '{rate}' is not in the database; as in the grid, "
+                                 "a rate is named after a phase or an element of the database.")
+        used = [0]
+        if self.kinetic_phases is not None:
+            numbers = getattr(self.kinetic_phases, 'block_numbers', None)
+            used += numbers if numbers is not None else [i + 1 for i in self.kinetic_phases.data]
+        number = int(max(used)) + 1
+        self.recirculating_column["kinetics_block"] = number
+        # the grid reads the same rates, so the volume must be defined there too
+        return (tables.kinetics_block(number, rates, {"note": "recirculating column reservoir", **settings})
+                + utils.reservoir_volume_block(self.recirculating_column["volume"]))
 
     def _check_recirculating_column_inlet(self, chem_stress) -> None:
         """The inlet well must start with the reservoir's solution."""
@@ -1780,6 +1856,10 @@ class Mup3d(object):
         assert self.wd is not None, "Model directory not specified"
         config_path = self.wd / "mf6rtm.toml"
         if self.recirculating_column is not None:
+            timing = self.config.reactive["timing"]
+            if self.recirculating_column["substeps"] > 1 and timing != "all":
+                raise ValueError("Recirculating column substeps above 1 needs reactions at every time step; "
+                                 f"set reactive_timing to 'all' (now '{timing}') or substeps to 1.")
             # set here so that it survives a set_config() made after set_recirculating_column()
             self.config.recirculating_column = dict(self.recirculating_column)
         print(self.config)
